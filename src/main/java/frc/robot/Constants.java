@@ -4,99 +4,105 @@
 
 package frc.robot;
 
-import edu.wpi.first.math.geometry.Translation2d;
-import edu.wpi.first.math.kinematics.SwerveDriveKinematics;
-import edu.wpi.first.math.trajectory.TrapezoidProfile;
-import edu.wpi.first.math.util.Units;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Set;
 
-/**
- * The Constants class provides a convenient place for teams to hold robot-wide
- * numerical or boolean
- * constants. This class should not be used for any other purpose. All constants
- * should be declared
- * globally (i.e. public static). Do not put anything functional in this class.
- *
- * <p>
- * It is advised to statically import this class (or one of its inner classes)
- * wherever the
- * constants are needed, to reduce verbosity.
- */
 public final class Constants {
+  private Constants() {}
+
+  public enum SparkModel { MAX, FLEX }
+
+  public enum DriveMotor {
+    NEO_VORTEX(6784),
+    NEO(5676);
+
+    public final double freeSpeedRpm;
+
+    DriveMotor(double freeSpeedRpm) {
+      this.freeSpeedRpm = freeSpeedRpm;
+    }
+  }
+
+  public enum ThroughBore { V1, V2 }
+
+  public record ModuleConfig(
+      String name,
+      int driveCanId, SparkModel driveSpark, DriveMotor driveMotor,
+      int steerCanId, SparkModel steerSpark, ThroughBore steeringEncoder,
+      double chassisOffsetDegrees, boolean driveInverted) {}
+
   public static final class DriveConstants {
-    // Driving Parameters - Note that these are not the maximum capable speeds of
-    // the robot, rather the allowed maximum speeds
-    public static final double kMaxSpeedMetersPerSecond = 4.8;
-    public static final double kMaxAngularSpeed = 2 * Math.PI; // radians per second
+    // Measure between steering axes, with the robot's front marked.
+    public static final double kWheelBaseInches = Double.NaN; // Front to rear
+    public static final double kTrackWidthInches = Double.NaN; // Left to right
 
-    // Chassis configuration
-    public static final double kTrackWidth = Units.inchesToMeters(26.5);
-    // Distance between centers of right and left wheels on robot
-    public static final double kWheelBase = Units.inchesToMeters(26.5);
-    // Distance between front and back wheels on robot
-    public static final SwerveDriveKinematics kDriveKinematics = new SwerveDriveKinematics(
-        new Translation2d(kWheelBase / 2, kTrackWidth / 2),
-        new Translation2d(kWheelBase / 2, -kTrackWidth / 2),
-        new Translation2d(-kWheelBase / 2, kTrackWidth / 2),
-        new Translation2d(-kWheelBase / 2, -kTrackWidth / 2));
+    // Fill in the eight CAN IDs and verify the models on your robot. Leave the
+    // chassis offsets unset until you can read the four angles on the dashboard.
+    public static final ModuleConfig kFrontLeft = new ModuleConfig(
+        "FrontLeft", -1, SparkModel.MAX, DriveMotor.NEO_VORTEX,
+        -1, SparkModel.MAX, ThroughBore.V2, Double.NaN, false);
+    public static final ModuleConfig kFrontRight = new ModuleConfig(
+        "FrontRight", -1, SparkModel.MAX, DriveMotor.NEO_VORTEX,
+        -1, SparkModel.MAX, ThroughBore.V2, Double.NaN, false);
+    public static final ModuleConfig kRearLeft = new ModuleConfig(
+        "RearLeft", -1, SparkModel.MAX, DriveMotor.NEO_VORTEX,
+        -1, SparkModel.MAX, ThroughBore.V2, Double.NaN, false);
+    public static final ModuleConfig kRearRight = new ModuleConfig(
+        "RearRight", -1, SparkModel.MAX, DriveMotor.NEO_VORTEX,
+        -1, SparkModel.MAX, ThroughBore.V2, Double.NaN, false);
 
-    // Angular offsets of the modules relative to the chassis in radians
-    public static final double kFrontLeftChassisAngularOffset = -Math.PI / 2;
-    public static final double kFrontRightChassisAngularOffset = 0;
-    public static final double kBackLeftChassisAngularOffset = Math.PI;
-    public static final double kBackRightChassisAngularOffset = Math.PI / 2;
+    // This order is shared by kinematics, commands, telemetry, and odometry.
+    public static final List<ModuleConfig> kModules =
+        List.of(kFrontLeft, kFrontRight, kRearLeft, kRearRight);
 
-    // SPARK MAX CAN IDs
-    public static final int kFrontLeftDrivingCanId = 11;
-    public static final int kRearLeftDrivingCanId = 13;
-    public static final int kFrontRightDrivingCanId = 15;
-    public static final int kRearRightDrivingCanId = 17;
+    // Starting limits for the first tests on a stand and on the floor.
+    public static final double kMaxSpeedMetersPerSecond = 0.5;
+    public static final double kMaxAngularSpeed = 0.75; // rad/s
 
-    public static final int kFrontLeftTurningCanId = 10;
-    public static final int kRearLeftTurningCanId = 12;
-    public static final int kFrontRightTurningCanId = 14;
-    public static final int kRearRightTurningCanId = 16;
-
-    public static final boolean kGyroReversed = false;
+    public static String hardwareSetupError() {
+      Set<Integer> sparkIds = new HashSet<>();
+      for (ModuleConfig module : kModules) {
+        for (int id : new int[] {module.driveCanId(), module.steerCanId()}) {
+          if (id < 1 || id > 63) {
+            return "Enter both SPARK CAN IDs (1-63) for " + module.name();
+          }
+          if (!sparkIds.add(id)) {
+            return "Duplicate SPARK CAN ID " + id + " at " + module.name();
+          }
+        }
+      }
+      if (!Double.isFinite(kWheelBaseInches) || kWheelBaseInches <= 0
+          || !Double.isFinite(kTrackWidthInches) || kTrackWidthInches <= 0) {
+        return "Enter the measured wheelbase and track width in Constants.java";
+      }
+      if (ModuleConstants.kDrivingMotorPinionTeeth <= 0
+          || ModuleConstants.kDrivingSpurGearTeeth <= 0
+          || !Double.isFinite(ModuleConstants.kWheelDiameterMeters)
+          || ModuleConstants.kWheelDiameterMeters <= 0) {
+        return "Enter the installed drive gears and wheel diameter in Constants.java";
+      }
+      return "";
+    }
   }
 
   public static final class ModuleConstants {
-    // The MAXSwerve module can be configured with one of three pinion gears: 12T,
-    // 13T, or 14T. This changes the drive speed of the module (a pinion gear with
-    // more teeth will result in a robot that drives faster).
-    public static final int kDrivingMotorPinionTeeth = 14;
-
-    // Calculations required for driving motor conversion factors and feed forward
-    public static final double kDrivingMotorFreeSpeedRps = NeoMotorConstants.kFreeSpeedRpm / 60;
+    public static final int kDrivingMotorPinionTeeth = 0; // Stock options: 12, 13, or 14
+    public static final int kDrivingSpurGearTeeth = 22; // Stock 3-inch MAXSwerve
     public static final double kWheelDiameterMeters = 0.0762;
-    public static final double kWheelCircumferenceMeters = kWheelDiameterMeters * Math.PI;
-    // 45 teeth on the wheel's bevel gear, 22 teeth on the first-stage spur gear, 15
-    // teeth on the bevel pinion
-    public static final double kDrivingMotorReduction = (45.0 * 22) / (kDrivingMotorPinionTeeth * 15);
-    public static final double kDriveWheelFreeSpeedRps = (kDrivingMotorFreeSpeedRps * kWheelCircumferenceMeters)
-        / kDrivingMotorReduction;
+
+    // Stock wheel bevel gear: 45 teeth. Stock bevel pinion: 15 teeth.
+    public static final double kDrivingMotorReduction =
+        (45.0 * kDrivingSpurGearTeeth) / (kDrivingMotorPinionTeeth * 15.0);
+  }
+
+  public static final class GyroConstants {
+    public static final int kPigeonCanId = -1; // Read from Phoenix Tuner X
+    public static final String kPigeonCanBus = "rio"; // CANivore name, if used
   }
 
   public static final class OIConstants {
     public static final int kDriverControllerPort = 0;
     public static final double kDriveDeadband = 0.05;
-  }
-
-  public static final class AutoConstants {
-    public static final double kMaxSpeedMetersPerSecond = 3;
-    public static final double kMaxAccelerationMetersPerSecondSquared = 3;
-    public static final double kMaxAngularSpeedRadiansPerSecond = Math.PI;
-    public static final double kMaxAngularSpeedRadiansPerSecondSquared = Math.PI;
-
-    public static final double kPXController = 1;
-    public static final double kPYController = 1;
-    public static final double kPThetaController = 1;
-
-    // Constraint for the motion profiled robot angle controller
-    public static final TrapezoidProfile.Constraints kThetaControllerConstraints = new TrapezoidProfile.Constraints(
-        kMaxAngularSpeedRadiansPerSecond, kMaxAngularSpeedRadiansPerSecondSquared);
-  }
-
-  public static final class NeoMotorConstants {
-    public static final double kFreeSpeedRpm = 5676;
   }
 }

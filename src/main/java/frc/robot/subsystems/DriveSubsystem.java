@@ -4,182 +4,223 @@
 
 package frc.robot.subsystems;
 
+import com.ctre.phoenix6.CANBus;
+import com.ctre.phoenix6.StatusSignal;
+import com.ctre.phoenix6.hardware.Pigeon2;
 import edu.wpi.first.hal.FRCNetComm.tInstances;
 import edu.wpi.first.hal.FRCNetComm.tResourceType;
 import edu.wpi.first.hal.HAL;
 import edu.wpi.first.math.geometry.Pose2d;
 import edu.wpi.first.math.geometry.Rotation2d;
+import edu.wpi.first.math.geometry.Translation2d;
 import edu.wpi.first.math.kinematics.ChassisSpeeds;
 import edu.wpi.first.math.kinematics.SwerveDriveKinematics;
 import edu.wpi.first.math.kinematics.SwerveDriveOdometry;
 import edu.wpi.first.math.kinematics.SwerveModulePosition;
 import edu.wpi.first.math.kinematics.SwerveModuleState;
-import edu.wpi.first.wpilibj.ADIS16470_IMU;
-import edu.wpi.first.wpilibj.ADIS16470_IMU.IMUAxis;
-import frc.robot.Constants.DriveConstants;
+import edu.wpi.first.math.util.Units;
+import edu.wpi.first.units.measure.Angle;
+import edu.wpi.first.wpilibj.DriverStation;
+import edu.wpi.first.wpilibj.smartdashboard.Field2d;
+import edu.wpi.first.wpilibj.smartdashboard.SmartDashboard;
 import edu.wpi.first.wpilibj2.command.SubsystemBase;
+import frc.robot.Constants.DriveConstants;
+import frc.robot.Constants.GyroConstants;
+import frc.robot.Constants.ModuleConfig;
 
 public class DriveSubsystem extends SubsystemBase {
-  // Create MAXSwerveModules
-  private final MAXSwerveModule m_frontLeft = new MAXSwerveModule(
-      DriveConstants.kFrontLeftDrivingCanId,
-      DriveConstants.kFrontLeftTurningCanId,
-      DriveConstants.kFrontLeftChassisAngularOffset);
+  private final MAXSwerveModule[] modules;
+  private final SwerveDriveKinematics kinematics;
+  private final String setupError;
 
-  private final MAXSwerveModule m_frontRight = new MAXSwerveModule(
-      DriveConstants.kFrontRightDrivingCanId,
-      DriveConstants.kFrontRightTurningCanId,
-      DriveConstants.kFrontRightChassisAngularOffset);
+  private final Pigeon2 pigeon;
+  private final StatusSignal<Angle> pigeonYaw;
+  private final Field2d field = new Field2d();
+  private SwerveDriveOdometry odometry;
+  private Rotation2d heading = Rotation2d.kZero;
+  private Rotation2d driverHeadingZero = Rotation2d.kZero;
+  private boolean gyroReady;
+  private boolean headingInitialized;
+  private boolean needsOdometryRebase = true;
+  private boolean feedbackAvailable;
 
-  private final MAXSwerveModule m_rearLeft = new MAXSwerveModule(
-      DriveConstants.kRearLeftDrivingCanId,
-      DriveConstants.kRearLeftTurningCanId,
-      DriveConstants.kBackLeftChassisAngularOffset);
-
-  private final MAXSwerveModule m_rearRight = new MAXSwerveModule(
-      DriveConstants.kRearRightDrivingCanId,
-      DriveConstants.kRearRightTurningCanId,
-      DriveConstants.kBackRightChassisAngularOffset);
-
-  // The gyro sensor
-  private final ADIS16470_IMU m_gyro = new ADIS16470_IMU();
-
-  // Odometry class for tracking robot pose
-  SwerveDriveOdometry m_odometry = new SwerveDriveOdometry(
-      DriveConstants.kDriveKinematics,
-      Rotation2d.fromDegrees(m_gyro.getAngle(IMUAxis.kZ)),
-      new SwerveModulePosition[] {
-          m_frontLeft.getPosition(),
-          m_frontRight.getPosition(),
-          m_rearLeft.getPosition(),
-          m_rearRight.getPosition()
-      });
-
-  /** Creates a new DriveSubsystem. */
   public DriveSubsystem() {
-    // Usage reporting for MAXSwerve template
+    String error = DriveConstants.hardwareSetupError();
+    if (error.isEmpty()) {
+      modules = DriveConstants.kModules.stream().map(MAXSwerveModule::new)
+          .toArray(MAXSwerveModule[]::new);
+      double halfWheelbase = Units.inchesToMeters(DriveConstants.kWheelBaseInches) / 2;
+      double halfTrackWidth = Units.inchesToMeters(DriveConstants.kTrackWidthInches) / 2;
+      kinematics = new SwerveDriveKinematics(
+          new Translation2d(halfWheelbase, halfTrackWidth),
+          new Translation2d(halfWheelbase, -halfTrackWidth),
+          new Translation2d(-halfWheelbase, halfTrackWidth),
+          new Translation2d(-halfWheelbase, -halfTrackWidth));
+      error = getModuleSetupError();
+    } else {
+      modules = new MAXSwerveModule[0];
+      kinematics = null;
+    }
+    setupError = error;
+
+    if (GyroConstants.kPigeonCanId >= 0 && GyroConstants.kPigeonCanId <= 62) {
+      CANBus bus = GyroConstants.kPigeonCanBus.equals("rio")
+          ? CANBus.roboRIO() : new CANBus(GyroConstants.kPigeonCanBus);
+      pigeon = new Pigeon2(GyroConstants.kPigeonCanId, bus);
+      pigeonYaw = pigeon.getYaw(false);
+    } else {
+      pigeon = null;
+      pigeonYaw = null;
+    }
+
+    SmartDashboard.putData("Swerve/Field", field);
+    if (!setupError.isEmpty()) {
+      DriverStation.reportWarning("Drivetrain outputs inhibited: " + setupError, false);
+    }
     HAL.report(tResourceType.kResourceType_RobotDrive, tInstances.kRobotDriveSwerve_MaxSwerve);
+  }
+
+  private String getModuleSetupError() {
+    for (MAXSwerveModule module : modules) {
+      if (!module.getConfigurationError().isEmpty()) {
+        return module.getConfigurationError();
+      }
+    }
+    for (ModuleConfig config : DriveConstants.kModules) {
+      if (!Double.isFinite(config.chassisOffsetDegrees())) {
+        return "Measure the chassis offset for " + config.name() + " while disabled";
+      }
+    }
+    return "";
   }
 
   @Override
   public void periodic() {
-    // Update the odometry in the periodic block
-    m_odometry.update(
-        Rotation2d.fromDegrees(m_gyro.getAngle(IMUAxis.kZ)),
-        new SwerveModulePosition[] {
-            m_frontLeft.getPosition(),
-            m_frontRight.getPosition(),
-            m_rearLeft.getPosition(),
-            m_rearRight.getPosition()
-        });
+    feedbackAvailable = modules.length > 0;
+    for (MAXSwerveModule module : modules) {
+      feedbackAvailable &= module.readFeedback();
+      module.publishTelemetry();
+    }
+    readHeading();
+    updateOdometry();
+
+    SmartDashboard.putBoolean("Swerve/DriveReady", isDriveReady());
+    SmartDashboard.putBoolean("Swerve/GyroReady", gyroReady);
+    SmartDashboard.putBoolean("Swerve/OdometryReady", odometry != null && !needsOdometryRebase);
+    SmartDashboard.putNumber("Swerve/PigeonYawDeg", heading.getDegrees());
+    SmartDashboard.putNumber("Swerve/DriverHeadingDeg", heading.minus(driverHeadingZero).getDegrees());
+    String status = setupError;
+    if (status.isEmpty()) {
+      status = feedbackAvailable ? "Ready for robot-relative drive" : "Waiting for SPARK feedback";
+    }
+    SmartDashboard.putString("Swerve/Status", status);
+    field.setRobotPose(getPose());
   }
 
-  /**
-   * Returns the currently-estimated pose of the robot.
-   *
-   * @return The pose.
-   */
+  private void readHeading() {
+    if (pigeonYaw == null) {
+      return;
+    }
+    // Phoenix reports yaw in degrees, counterclockwise positive like WPILib.
+    pigeonYaw.refresh();
+    double yawDegrees = pigeonYaw.getValueAsDouble();
+    gyroReady = pigeonYaw.getStatus().isOK() && Double.isFinite(yawDegrees);
+    if (gyroReady) {
+      heading = Rotation2d.fromDegrees(yawDegrees);
+      if (!headingInitialized) {
+        driverHeadingZero = heading;
+        headingInitialized = true;
+      }
+    }
+  }
+
+  private void updateOdometry() {
+    if (!isDriveReady() || !gyroReady) {
+      needsOdometryRebase = true;
+      return;
+    }
+    SwerveModulePosition[] positions = getModulePositions();
+    if (odometry == null) {
+      odometry = new SwerveDriveOdometry(kinematics, heading, positions);
+    } else if (needsOdometryRebase) {
+      // Wheel travel during a feedback interruption cannot be assigned a reliable pose.
+      odometry.resetPosition(heading, positions, odometry.getPoseMeters());
+    } else {
+      odometry.update(heading, positions);
+    }
+    needsOdometryRebase = false;
+  }
+
+  private SwerveModulePosition[] getModulePositions() {
+    return new SwerveModulePosition[] {
+        modules[0].getPosition(), modules[1].getPosition(),
+        modules[2].getPosition(), modules[3].getPosition()
+    };
+  }
+
+  private boolean isDriveReady() {
+    return setupError.isEmpty() && feedbackAvailable;
+  }
+
+  public boolean isGyroReady() {
+    return gyroReady;
+  }
+
   public Pose2d getPose() {
-    return m_odometry.getPoseMeters();
+    return odometry == null ? Pose2d.kZero : odometry.getPoseMeters();
   }
 
-  /**
-   * Resets the odometry to the specified pose.
-   *
-   * @param pose The pose to which to set the odometry.
-   */
   public void resetOdometry(Pose2d pose) {
-    m_odometry.resetPosition(
-        Rotation2d.fromDegrees(m_gyro.getAngle(IMUAxis.kZ)),
-        new SwerveModulePosition[] {
-            m_frontLeft.getPosition(),
-            m_frontRight.getPosition(),
-            m_rearLeft.getPosition(),
-            m_rearRight.getPosition()
-        },
-        pose);
+    if (odometry != null && !needsOdometryRebase) {
+      odometry.resetPosition(heading, getModulePositions(), pose);
+    }
   }
 
-  /**
-   * Method to drive the robot using joystick info.
-   *
-   * @param xSpeed        Speed of the robot in the x direction (forward).
-   * @param ySpeed        Speed of the robot in the y direction (sideways).
-   * @param rot           Angular rate of the robot.
-   * @param fieldRelative Whether the provided x and y speeds are relative to the
-   *                      field.
-   */
-  public void drive(double xSpeed, double ySpeed, double rot, boolean fieldRelative) {
-    // Convert the commanded speeds into the correct units for the drivetrain
-    double xSpeedDelivered = xSpeed * DriveConstants.kMaxSpeedMetersPerSecond;
-    double ySpeedDelivered = ySpeed * DriveConstants.kMaxSpeedMetersPerSecond;
-    double rotDelivered = rot * DriveConstants.kMaxAngularSpeed;
-
-    var swerveModuleStates = DriveConstants.kDriveKinematics.toSwerveModuleStates(
-        fieldRelative
-            ? ChassisSpeeds.fromFieldRelativeSpeeds(xSpeedDelivered, ySpeedDelivered, rotDelivered,
-                Rotation2d.fromDegrees(m_gyro.getAngle(IMUAxis.kZ)))
-            : new ChassisSpeeds(xSpeedDelivered, ySpeedDelivered, rotDelivered));
-    SwerveDriveKinematics.desaturateWheelSpeeds(
-        swerveModuleStates, DriveConstants.kMaxSpeedMetersPerSecond);
-    m_frontLeft.setDesiredState(swerveModuleStates[0]);
-    m_frontRight.setDesiredState(swerveModuleStates[1]);
-    m_rearLeft.setDesiredState(swerveModuleStates[2]);
-    m_rearRight.setDesiredState(swerveModuleStates[3]);
-  }
-
-  /**
-   * Sets the wheels into an X formation to prevent movement.
-   */
-  public void setX() {
-    m_frontLeft.setDesiredState(new SwerveModuleState(0, Rotation2d.fromDegrees(45)));
-    m_frontRight.setDesiredState(new SwerveModuleState(0, Rotation2d.fromDegrees(-45)));
-    m_rearLeft.setDesiredState(new SwerveModuleState(0, Rotation2d.fromDegrees(-45)));
-    m_rearRight.setDesiredState(new SwerveModuleState(0, Rotation2d.fromDegrees(45)));
-  }
-
-  /**
-   * Sets the swerve ModuleStates.
-   *
-   * @param desiredStates The desired SwerveModule states.
-   */
-  public void setModuleStates(SwerveModuleState[] desiredStates) {
-    SwerveDriveKinematics.desaturateWheelSpeeds(
-        desiredStates, DriveConstants.kMaxSpeedMetersPerSecond);
-    m_frontLeft.setDesiredState(desiredStates[0]);
-    m_frontRight.setDesiredState(desiredStates[1]);
-    m_rearLeft.setDesiredState(desiredStates[2]);
-    m_rearRight.setDesiredState(desiredStates[3]);
-  }
-
-  /** Resets the drive encoders to currently read a position of 0. */
-  public void resetEncoders() {
-    m_frontLeft.resetEncoders();
-    m_rearLeft.resetEncoders();
-    m_frontRight.resetEncoders();
-    m_rearRight.resetEncoders();
-  }
-
-  /** Zeroes the heading of the robot. */
+  /** Calibrates the driver's forward direction while keeping the field pose frame. */
   public void zeroHeading() {
-    m_gyro.reset();
+    if (gyroReady) {
+      driverHeadingZero = heading;
+    }
   }
 
-  /**
-   * Returns the heading of the robot.
-   *
-   * @return the robot's heading in degrees, from -180 to 180
-   */
-  public double getHeading() {
-    return Rotation2d.fromDegrees(m_gyro.getAngle(IMUAxis.kZ)).getDegrees();
+  /** Drives from normalized joystick inputs. Positive X is forward, Y left, and omega CCW. */
+  public void drive(double xSpeed, double ySpeed, double rot, boolean fieldRelative) {
+    if (!isDriveReady() || (fieldRelative && !gyroReady)) {
+      stop();
+      return;
+    }
+    double vx = xSpeed * DriveConstants.kMaxSpeedMetersPerSecond;
+    double vy = ySpeed * DriveConstants.kMaxSpeedMetersPerSecond;
+    double omega = rot * DriveConstants.kMaxAngularSpeed;
+    ChassisSpeeds robotSpeeds = fieldRelative
+        ? ChassisSpeeds.fromFieldRelativeSpeeds(vx, vy, omega, heading.minus(driverHeadingZero))
+        : new ChassisSpeeds(vx, vy, omega);
+    setModuleStates(kinematics.toSwerveModuleStates(robotSpeeds));
   }
 
-  /**
-   * Returns the turn rate of the robot.
-   *
-   * @return The turn rate of the robot, in degrees per second
-   */
-  public double getTurnRate() {
-    return m_gyro.getRate(IMUAxis.kZ) * (DriveConstants.kGyroReversed ? -1.0 : 1.0);
+  public void setModuleStates(SwerveModuleState[] states) {
+    if (!isDriveReady() || !DriverStation.isEnabled()) {
+      stop();
+      return;
+    }
+    SwerveDriveKinematics.desaturateWheelSpeeds(states, DriveConstants.kMaxSpeedMetersPerSecond);
+    for (int i = 0; i < modules.length; i++) {
+      modules[i].setDesiredState(states[i]);
+    }
+  }
+
+  public void setX() {
+    setModuleStates(new SwerveModuleState[] {
+        new SwerveModuleState(0, Rotation2d.fromDegrees(45)),
+        new SwerveModuleState(0, Rotation2d.fromDegrees(-45)),
+        new SwerveModuleState(0, Rotation2d.fromDegrees(-45)),
+        new SwerveModuleState(0, Rotation2d.fromDegrees(45))
+    });
+  }
+
+  public void stop() {
+    for (MAXSwerveModule module : modules) {
+      module.stop();
+    }
   }
 }
